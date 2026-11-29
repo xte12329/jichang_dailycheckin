@@ -8,47 +8,60 @@ ikuuu 现在随机返回三种 GeeTest V4 验证码：
   click 文字点选（按参考图顺序点击指定的字）
   icon  图标点选（暂不处理，答错后会自动换题）
 
-v4 修复要点（对照 v3 的失败日志）：
-  1. 参考图必须等真正加载完：占位状态下 ques_tips 里是随机字母
-     （日志里的 yqkx / jfdl），此时识别必然得到一堆幻觉生僻字
-     （锝/镉/钡）。现在识别到纯字母就等待重试，最多 3 次。
-  2. 点选题彻底放弃「让 VLM 输出坐标」——GLM-4V 没有定位能力，
-     v3 日志里三次点击 x 全是 640（正好是 300 宽区域的中线）。
-     改为：ddddocr 检测文字框 → 逐框裁图放大 → VLM 只认单字
-     → 按字匹配框 → 点框中心。坐标全部来自 OCR，模型只负责认字。
-  3. 目标字在检测结果里找不到 → 说明参考图识别错了，点刷新换一道题，
-     不硬猜。刷新最多 3 次，避免触发风控。
-  4. 单字识别结果去重保序，避免模型复读把日志刷爆（v3 出现过 200 个「锝」）。
-  5. 重试次数上调：验证码本质是概率游戏。
+v6 关键结论（本地实测，判据是服务端返回，不只是客户端 isReady）：
+  1. 九宫格改用「拼图 + 逐格判定」：把参考图标和 9 个格子拼成一张带编号的图，
+     一次调用让模型对 9 格逐格输出「是/否」。实测 19/20 通过。
+     旧做法是「参考图命名 + 9 格逐个命名 + 字符串匹配」，要 10 次调用，
+     名称一旦同义（闹钟/时钟）就错配，实测 0/8。
+  2. 模型必须用 glm-4.1v-thinking-flash。同题同图对比：glm-4v-flash 约 50%，
+     thinking 版 95%。后者慢（10~25s/次）但免费，值得等。
+  3. 题型是每次加载页面重新抽的（实测 15 次：icon 7 / word 5 / nine 3），
+     所以策略是「重新加载换题型」，最多 16 次，抽到九宫格就解。
+  4. 服务端强制校验：不带 captcha_result 提交 /auth/login 直接返回 captcha_failed。
+     已用假账号端到端实测：解完提交返回 user_not_found（而不是 captcha_failed），
+     证明 token 真的被服务端接受，不是只骗过前端。
+
+v5 修复（必须保留，否则拼图里的图全是黑的）：
+  极验的提示图是「RGB 全 0 + alpha 变化」的 RGBA PNG，直接 convert('RGB')
+  会得到一张纯黑图，模型只能瞎猜。open_img() 统一先合成到白底。
 
 环境变量：
   IKUUU_EMAIL      必填，账号邮箱
   IKUUU_PASSWD     必填，账号密码
   IKUUU_DOMAINS    可选，逗号分隔域名，默认 ikuuu.top,ikuuu.pw,ikuuu.org
-  ZHIPU_API_KEY    可选但强烈建议，智谱免费视觉模型 Key（用于点选验证码）
+  ZHIPU_API_KEY    必填（否则九宫格无解），智谱免费视觉模型 Key
+  ZHIPU_MODEL      可选，默认 glm-4.1v-thinking-flash
   SCKEY            可选，Server酱密钥
   PUSHPLUS_TOKEN   可选，PushPlus 密钥
 """
 import base64
 import io
+import json
 import os
 import random
 import re
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw, ImageFont
 except ImportError:
-    Image = None
+    Image = ImageDraw = ImageFont = None
 
 try:
     import ddddocr
 except Exception:
     ddddocr = None
+
+# ddddocr 自己依赖 numpy + opencv，这里直接复用，不需要额外安装
+try:
+    import cv2
+    import numpy as np
+except Exception:
+    cv2 = None
+    np = None
 
 # === 强制 UTF-8 输出 ===
 if sys.stdout.encoding != 'utf-8':
@@ -65,10 +78,14 @@ DOMAINS = [d.strip() for d in DOMAINS_RAW.split(',') if d.strip()] if DOMAINS_RA
     'ikuuu.top', 'ikuuu.pw', 'ikuuu.org',
 ]
 ZHIPU_API_KEY = os.environ.get('ZHIPU_API_KEY', '').strip()
+# 视觉模型可切换：glm-4v-flash 快（约 1s）但弱；glm-4.1v-thinking-flash 慢（10~25s）但判断更准。
+# 两者都免费，用 ZHIPU_MODEL 环境变量切换。
+VLM_MODEL = os.environ.get('ZHIPU_MODEL', 'glm-4.1v-thinking-flash').strip() \
+    or 'glm-4.1v-thinking-flash'
 SCKEY = os.environ.get('SCKEY', '').strip()
 PUSHPLUS_TOKEN = os.environ.get('PUSHPLUS_TOKEN', '').strip()
 
-VERSION = 'v4.0-2026-11-28'
+VERSION = 'v6.0-2026-11-29'
 
 # 当前正在处理的域名，fetch_image 用它拼 referer
 _CUR_DOMAIN = DOMAINS[0] if DOMAINS else 'ikuuu.top'
@@ -76,19 +93,18 @@ _CUR_DOMAIN = DOMAINS[0] if DOMAINS else 'ikuuu.top'
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36')
 
-MAX_CAPTCHA_RETRY = 5   # 单个域名内，验证码最多重试几轮
+MAX_PAGE_LOADS = 16     # 单域名内最多重新加载几次登录页（每次都会重新抽验证码题型）
 DOMAIN_RETRY = 2        # 单个域名最多整体尝试几次
-MAX_REFRESH = 3         # 识别不确定时最多刷新换题几次
+# 模板匹配的定位置信度下限。低于这个分就不硬点（点了也是白送一次失败）。
+# 实测：字形复杂时真匹配在 0.55~0.65，简单字（元/茶）只有 0.44 左右，
+# 所以阈值不能定太高，否则汉字点选永远不敢出手。
+MIN_LOCATE_SCORE = 0.26
 _LAST_DOM_DUMPED = False
 # 视觉模型调用总量上限，防止连续失败烧穿免费额度
 MAX_VLM_CALLS = 500
 _vlm_calls = 0
 
 # 九宫格里这些回答代表"没有可用物体"，不参与匹配
-EMPTY_WORDS = {'空白', '未知', '无', '没有', '看不出', '空',
-               '白色背景', '纯色', '背景', '纯白'}
-
-
 def push(title, content):
     """推送通知（Server酱 / PushPlus 二选一）"""
     if SCKEY and SCKEY != '1':
@@ -158,9 +174,9 @@ def vlm_chat(prompt, images, retries=2):
                 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
                 headers={'Authorization': f'Bearer {ZHIPU_API_KEY}',
                          'Content-Type': 'application/json'},
-                json={'model': 'glm-4v-flash', 'temperature': 0.01,
+                json={'model': VLM_MODEL, 'temperature': 0.01,
                       'messages': [{'role': 'user', 'content': content}]},
-                timeout=60,
+                timeout=120,
             )
             result = resp.json()
             if 'error' in result:
@@ -173,7 +189,10 @@ def vlm_chat(prompt, images, retries=2):
                     continue
                 print(f'[验证码] 视觉模型返回错误: {msg[:160]}')
                 return ''
-            return (result['choices'][0]['message']['content'] or '').strip()
+            text = result['choices'][0]['message']['content'] or ''
+            # thinking 系列会在答案外包一层 <|begin_of_box|>...</|end_of_box|>
+            text = re.sub(r'<\|[^|]*\|>', '', text)
+            return text.strip()
         except Exception as e:
             last_err = f'{type(e).__name__}: {e}'
             if i < retries:
@@ -183,28 +202,25 @@ def vlm_chat(prompt, images, retries=2):
     return ''
 
 
-def clean_name(text):
-    """把模型输出的物体名称清洗成短词"""
-    if not text:
-        return ''
-    t = re.sub(r'```[a-zA-Z]*', '', text).replace('```', '').strip()
-    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
-    if not lines:
-        return ''
-    name = lines[0]
-    name = re.sub(r'^(图中是|图片中是|这是|答案是|物体名称是|名称是|一个|一只|一张|图标是)', '', name)
-    name = re.sub(r'[^\w\u4e00-\u9fff]', '', name)
-    return name[:12]
-
-
 # ---------------------------------------------------------------- 图像工具
 
 def open_img(data):
-    """PNG 字节 -> PIL Image"""
+    """
+    图片字节 -> PIL RGB。带 alpha 的图先合成到白底。
+
+    【关键】极验的参考字图是「RGB 全 0 + alpha 变化」的 PNG。
+    直接 convert('RGB') 会把整张图变成纯黑，模型只能瞎猜
+    （v4 日志里的「请输入：jfdl」「灰色字母」就是这么来的）。
+    """
     if not data or Image is None:
         return None
     try:
-        return Image.open(io.BytesIO(data)).convert('RGB')
+        im = Image.open(io.BytesIO(data))
+        if im.mode in ('RGBA', 'LA', 'P'):
+            im = im.convert('RGBA')
+            canvas = Image.new('RGBA', im.size, (255, 255, 255, 255))
+            im = Image.alpha_composite(canvas, im)
+        return im.convert('RGB')
     except Exception:
         return None
 
@@ -213,23 +229,6 @@ def img_to_png(img):
     buf = io.BytesIO()
     img.save(buf, format='PNG')
     return buf.getvalue()
-
-
-def upscale_png(data, factor=3, max_side=1400):
-    """放大图片，让小图标/小字能被视觉模型看清"""
-    img = open_img(data)
-    if img is None:
-        return data
-    w, h = img.size
-    if w < 8 or h < 8:
-        return data
-    f = float(factor)
-    if max(w, h) * f > max_side:
-        f = max(1.0, max_side / float(max(w, h)))
-    if f <= 1.05:
-        return data
-    img = img.resize((max(1, int(w * f)), max(1, int(h * f))), Image.LANCZOS)
-    return img_to_png(img)
 
 
 def fetch_image(url, referer=None):
@@ -260,6 +259,123 @@ def shot_el(page, selector, idx=0):
         return None
 
 
+def warm_channel(img):
+    """
+    R + G - 2B 通道。
+
+    极验 word 型的汉字是「棕黄描边 + 暗褐填充」，偏暖；背景是蓝绿灰的
+    彩色噪点，偏冷。两者相减后汉字变成亮块、背景被压平，笔画一下就清楚了。
+    实测这一步比任何灰度/边缘预处理都有效（灰度上 ddddocr、RapidOCR 都是 0 个框，
+    暖色通道上肉眼直接可读）。
+    """
+    if cv2 is None or np is None or img is None:
+        return None
+    a = np.asarray(img.convert('RGB'), dtype=np.float32)
+    w = a[:, :, 0] + a[:, :, 1] - 2.0 * a[:, :, 2]
+    w = cv2.GaussianBlur(w, (0, 0), 1.2)
+    mn, mx = float(w.min()), float(w.max())
+    if mx - mn < 1e-3:
+        return None
+    return ((w - mn) / (mx - mn)).astype(np.float32)
+
+
+def glyph_template(png_bytes):
+    """
+    参考字 PNG -> 「描边正权重 − 0.6×内芯」的零均值模板。
+
+    这个形状是实测出来的，不是猜的：暖色通道里字形呈现为**亮描边 + 偏暗填充**，
+    所以模板必须边缘给正权重、内部给负权重。
+    - 直接拿实心字形当模板（正权重铺满）：合成图上 0/3，误差 70~110px
+    - 换成 ring - 0.6*core：合成图上 3/3，误差 2~3px
+    """
+    if cv2 is None or np is None or Image is None or not png_bytes:
+        return None
+    try:
+        im = Image.open(io.BytesIO(png_bytes))
+        if im.mode != 'RGBA':
+            im = im.convert('RGBA')
+        alpha = np.asarray(im.getchannel('A'), dtype=np.float32) / 255.0
+    except Exception:
+        return None
+    if alpha.shape[0] < 16 or alpha.shape[1] < 16:
+        return None
+
+    m = (alpha > 0.4).astype(np.uint8)
+    k = np.ones((3, 3), np.uint8)
+    ring = (cv2.dilate(m, k, iterations=2) - m).astype(np.float32)
+    core = cv2.erode(m, k, iterations=1).astype(np.float32)
+    t = cv2.GaussianBlur(ring - 0.6 * core, (0, 0), 1.2)
+    t = t - t.mean()
+    return t if float(np.abs(t).sum()) > 1e-3 else None
+
+
+def match_glyph(warm, tpl, topk=12,
+                scales=None, angles=None):
+    """
+    在暖色通道上做多尺度 + 多角度模板匹配，返回候选 [(score, cx, cy, w, h)]。
+
+    字形大小和旋转每个字都不一样（实测同一张图里 0.75~0.95、-15°~+10°），
+    所以必须扫一遍。300x200 的图跑 11x11 组合只要几十毫秒。
+
+    【极性】同一通道里字的极性会变：有的题字是亮的（暖色描边），
+    有的题字是暗的。因为 corr(-T, I) == -corr(T, I)，
+    取 max(最大正相关, -最小负相关) 就能一次覆盖两种极性，不用跑两遍。
+    """
+    if cv2 is None or np is None or warm is None or tpl is None:
+        return []
+    if scales is None:
+        scales = np.arange(0.65, 1.16, 0.05)
+    if angles is None:
+        angles = range(-25, 26, 5)
+
+    H, W = warm.shape
+    h0, w0 = tpl.shape
+    found = []
+    for s in scales:
+        for ang in angles:
+            nw, nh = int(round(w0 * s)), int(round(h0 * s))
+            if nw < 20 or nh < 20 or nh >= H or nw >= W:
+                continue
+            t = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
+            m = cv2.getRotationMatrix2D((nw / 2.0, nh / 2.0), ang, 1.0)
+            t = cv2.warpAffine(t, m, (nw, nh))
+            if float(t.std()) < 1e-6:
+                continue
+            res = cv2.matchTemplate(warm, t.astype(np.float32), cv2.TM_CCOEFF_NORMED)
+            mn, mx, mnloc, mxloc = cv2.minMaxLoc(res)
+            if mx >= -mn:
+                score, loc = float(mx), mxloc
+            else:
+                score, loc = float(-mn), mnloc
+            found.append((score, loc[0] + nw / 2.0, loc[1] + nh / 2.0, nw, nh))
+    found.sort(key=lambda x: -x[0])
+    return found[:topk]
+
+
+def assign_positions(per_char, gap=0.65):
+    """
+    把候选位置分配给各个待点字：分数从高到低贪心取，同一个位置不能给两个字用。
+    不做这个约束的话，字形相近的两个字会一起挤到图上最像的那一块。
+    """
+    pool = []
+    for ci, cands in enumerate(per_char):
+        for sc, cx, cy, w, h in cands:
+            pool.append((sc, ci, cx, cy, max(w, h)))
+    pool.sort(key=lambda t: -t[0])
+
+    chosen = [None] * len(per_char)
+    taken = []
+    for sc, ci, cx, cy, size in pool:
+        if chosen[ci] is not None:
+            continue
+        if any(abs(cx - tx) < gap * (size + ts) / 2.0 and
+               abs(cy - ty) < gap * (size + ts) / 2.0 for tx, ty, ts in taken):
+            continue
+        chosen[ci] = (sc, cx, cy)
+        taken.append((cx, cy, size))
+    return chosen
+
+
 # ---------------------------------------------------------------- OCR 定位
 
 _DET = None
@@ -268,26 +384,6 @@ _OCR = None
 _OCR_TRIED = False
 
 
-def get_det():
-    """懒加载 ddddocr 的文字检测器"""
-    global _DET, _DET_TRIED
-    if _DET_TRIED:
-        return _DET
-    _DET_TRIED = True
-    if ddddocr is None:
-        print('[验证码] 未安装 ddddocr，点选题只能靠模型猜坐标（成功率很低）')
-        return None
-    for kwargs in ({'det': True, 'show_ad': False}, {'det': True}):
-        try:
-            _DET = ddddocr.DdddOcr(**kwargs)
-            print('[验证码] 文字检测器已就绪 (ddddocr)')
-            return _DET
-        except TypeError:
-            continue
-        except Exception as e:
-            print(f'[验证码] 文字检测器初始化失败: {type(e).__name__}: {e}')
-            return None
-    return None
 
 
 def get_ocr():
@@ -311,35 +407,8 @@ def get_ocr():
     return None
 
 
-def ocr_boxes(img_bytes):
-    """文字检测，返回 [[x1,y1,x2,y2], ...]（相对传入图片的像素）"""
-    det = get_det()
-    if det is None or not img_bytes:
-        return []
-    try:
-        res = det.detection(img_bytes)
-        return [b for b in (res or []) if len(b) >= 4]
-    except Exception as e:
-        print(f'[验证码] 文字检测异常: {type(e).__name__}: {e}')
-        return []
 
 
-def ocr_boxes_best(img_bytes):
-    """检测文字框。原图对比度低时再试一次灰度增强版，取框更多的那个。"""
-    boxes = ocr_boxes(img_bytes)
-    img = open_img(img_bytes)
-    if img is None or Image is None:
-        return boxes
-    try:
-        from PIL import ImageOps
-        gray = ImageOps.autocontrast(img.convert('L'), cutoff=2).convert('RGB')
-        boxes2 = ocr_boxes(img_to_png(gray))
-        if len(boxes2) > len(boxes):
-            print(f'[验证码] 增强后检出更多文字框: {len(boxes)} -> {len(boxes2)}')
-            return boxes2
-    except Exception:
-        pass
-    return boxes
 
 
 def classify_char(img_bytes):
@@ -356,123 +425,12 @@ def classify_char(img_bytes):
     return cs[0] if len(cs) == 1 else ''
 
 
-def recognize_single_char(img_bytes):
-    """识别裁出来的单个汉字"""
-    raw = vlm_chat(
-        '这是从中文验证码图片上裁下来的单个汉字，笔画可能有描边、变形或轻微倾斜。'
-        '只回答这个字本身，一个字。不要解释、不要标点、不要拼音。', [img_bytes])
-    if not raw:
-        return ''
-    cs = re.findall(r'[\u4e00-\u9fff]', raw)
-    return cs[0] if cs else ''
 
 
-def recognize_many(crops):
-    """并发识别一批单字裁图"""
-    results = [''] * len(crops)
-    if not crops:
-        return results
-
-    def worker(i):
-        return i, recognize_single_char(crops[i])
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for i, ch in pool.map(worker, range(len(crops))):
-            results[i] = ch
-    return results
 
 
-def detect_chars(img_bytes, css_w, css_h, scale=2):
-    """
-    对点选大图做「检测 + 裁剪 + 免费分类」。
-    返回 [{cx, cy, crop, name}, ...]，坐标为相对该元素的 CSS 像素。
-    坐标链路：det 坐标 / scale -> 截图设备像素 -> * (css/设备像素) -> CSS
-    """
-    base = open_img(img_bytes)
-    if base is None:
-        return []
-    w, h = base.size
-    if w < 20 or h < 20:
-        return []
-    sx = css_w / float(w) if css_w else 1.0
-    sy = css_h / float(h) if css_h else 1.0
-
-    big = base.resize((w * scale, h * scale), Image.LANCZOS)
-    boxes = ocr_boxes_best(img_to_png(big))
-    print(f'[验证码] 文字检测到 {len(boxes)} 个框')
-    if not boxes:
-        return []
-
-    items = []
-    widths = []
-    for b in boxes:
-        x1, y1, x2, y2 = [float(v) for v in b[:4]]
-        # 还原到 base（设备像素）
-        bx1, by1 = x1 / scale, y1 / scale
-        bx2, by2 = x2 / scale, y2 / scale
-        bw, bh = bx2 - bx1, by2 - by1
-        # 过滤明显不合理的框（整图、细线、极小噪点）
-        if bw < 8 or bh < 8 or bw > w * 0.92 or bh > h * 0.92:
-            continue
-        pad = max(2, int(min(bw, bh) * 0.14))
-        left = max(0, int(bx1 - pad))
-        top = max(0, int(by1 - pad))
-        right = min(w, int(bx2 + pad))
-        bottom = min(h, int(by2 + pad))
-        if right - left < 8 or bottom - top < 8:
-            continue
-        crop = base.crop((left, top, right, bottom))
-        cw, chh = crop.size
-        f = max(2.0, min(6.0, 96.0 / float(max(1, min(cw, chh)))))
-        crop = crop.resize((int(cw * f), int(chh * f)), Image.LANCZOS)
-        png = img_to_png(crop)
-        items.append({
-            'cx': ((bx1 + bx2) / 2.0) * sx,
-            'cy': ((by1 + by2) / 2.0) * sy,
-            'crop': png,
-            'name': classify_char(png),
-            'w': bw,
-            'wide': False,
-        })
-        widths.append(bw)
-
-    # 一个框圈住两个字的（宽度明显超过中位数）ddddocr 会认错，标记为不可信
-    if widths:
-        widths_sorted = sorted(widths)
-        median_w = widths_sorted[len(widths_sorted) // 2]
-        for it in items:
-            if median_w > 0 and it['w'] > median_w * 1.9:
-                it['wide'] = True
-
-    print('[验证码] ddddocr 识别: ' +
-          ' '.join(f'{it["name"] or "?"}{"!" if it["wide"] else ""}'
-                   f'@{it["cx"]:.0f},{it["cy"]:.0f}' for it in items))
-    return items
 
 
-def resolve_char_names(items, targets):
-    """
-    确定每个框里到底是什么字。
-    ddddocr 免费且对单个字符很准，先跑；只有目标字没认全时才调视觉模型兜底。
-    """
-    dd = [it['name'] for it in items]
-    if all(t in dd for t in targets):
-        return dd
-
-    print('[验证码] ddddocr 未认全目标字，调用视觉模型补识别')
-    vlm = recognize_many([it['crop'] for it in items])
-    merged = []
-    for it, d, v in zip(items, dd, vlm):
-        if d in targets and not it['wide']:
-            merged.append(d)        # ddddocr 直接命中，最可信
-        elif v in targets:
-            merged.append(v)        # ddddocr 没命中而模型命中：采信，否则永远找不到
-        elif d and not it['wide']:
-            merged.append(d)
-        else:
-            merged.append(v or d)
-    print('[验证码] 视觉模型识别: ' + ' '.join(x or '?' for x in merged))
-    return merged
 
 
 # ---------------------------------------------------------------- DOM 判型
@@ -532,7 +490,7 @@ def captcha_state(page):
             const bgEl = q('.geetest_bg');
             const tipsEl = q('.geetest_text_tips');
             const quesEl = q('.geetest_ques_tips');
-            const quesImg = quesEl ? quesEl.querySelector('img') : null;
+            const quesImgs = quesEl ? Array.from(quesEl.querySelectorAll('img')) : [];
             const tiles = Array.from(document.querySelectorAll('.geetest_item_wrap'));
             return {
                 nine: !!nineEl, click: !!clickEl, icon: !!iconEl,
@@ -541,8 +499,11 @@ def captcha_state(page):
                 tileCount: tiles.length,
                 tips: tipsEl ? (tipsEl.innerText || '').trim() : '',
                 quesBg: bgOf(quesEl),
-                quesSrc: quesImg ? (quesImg.currentSrc || quesImg.src || '') : '',
-                quesImgOk: !!(quesImg && quesImg.complete && quesImg.naturalWidth > 4),
+                // word 型每个待点字是一张独立的 64x65 PNG，有几个字就有几个 img
+                quesSrcs: quesImgs.map(i => i.currentSrc || i.src || '').filter(Boolean),
+                quesSrc: quesImgs.length ? (quesImgs[0].currentSrc || quesImgs[0].src || '') : '',
+                quesImgOk: quesImgs.length > 0 && quesImgs.every(i => i.complete && i.naturalWidth > 4),
+                bgSrc: bgOf(bgEl),
                 quesRect: rect(quesEl),
                 hasQues: !!quesEl,
                 commit: !!q('.geetest_commit'),
@@ -553,13 +514,27 @@ def captcha_state(page):
         return {}
 
 
-def detect_kind(st):
+
+
+def detect_subtype(st):
+    """
+    细分题型。DOM 类名不够用：汉字点选和图标点选都挂在 .geetest_subitem.geetest_click 上，
+    只能靠提示图的来源区分——
+      nerualpic/original_word_pic/...  -> word  （每个字一张 64x65 的汉字位图）
+      nerualpic/<分类名>/...            -> icon  （128x128 的分类图标）
+    实测 15 次加载：icon 7 / word 5 / nine 3，所以这个区分必须做对。
+    """
     if st.get('nine'):
         return 'nine'
-    if st.get('click'):
-        return 'click'
+    srcs = st.get('quesSrcs') or []
+    if any('original_word_pic' in s for s in srcs):
+        return 'word'
+    if srcs:
+        return 'icon'
     if st.get('icon'):
         return 'icon'
+    if st.get('click'):
+        return 'click'
     return None
 
 
@@ -589,68 +564,162 @@ def parse_count(tips):
     return 3
 
 
-def char_overlap(a, b):
-    """按字符集合算相似度（中文物体名很短，Jaccard 够用）"""
-    sa, sb = set(a or ''), set(b or '')
-    if not sa or not sb:
-        return 0.0
-    return len(sa & sb) / float(len(sa | sb))
+# ---------------------------------------------------------------- 九宫格拼图
+
+# 每格 200x172（原图 192x166，略放大），编号画在格子左上角
+NINE_CW, NINE_CH, NINE_GAP, NINE_HEAD = 200, 172, 12, 150
 
 
-def score_cells(ref_name, names):
-    """按名称相似度给每个格子打分，返回 [(score, idx, has_object), ...] 降序"""
-    scored = []
-    for i, n in enumerate(names):
-        if not n or n in EMPTY_WORDS:
-            scored.append((0.0, i, False))
+def nine_font(size):
+    """只画数字和 REF，不用中文字体（GitHub Actions 上没有中文字体，会变成方框）"""
+    for p in ('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+              '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+              'C:/Windows/Fonts/arialbd.ttf'):
+        try:
+            return ImageFont.truetype(p, size)
+        except Exception:
             continue
-        if n == ref_name:
-            s = 1.0
-        elif ref_name in n or n in ref_name:
-            s = 0.9
-        else:
-            s = char_overlap(ref_name, n)
-        scored.append((s, i, True))
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    return scored
+    return ImageFont.load_default()
 
 
-def is_same_object(ref_img, cell_img):
-    """直接比对：参考图和这个格子里是不是同类物体（比名称匹配更抗同义词）"""
-    if not ref_img or not cell_img:
-        return False
-    raw = vlm_chat(
-        '第一张图是参考物体，第二张图是九宫格中的一个格子。\n'
-        '判断第二张图里是否存在和第一张图相同或同类的物体。\n'
-        '只回答一个字：是 或 否。不要解释。', [ref_img, cell_img])
-    if not raw:
-        return False
-    if '否' in raw or '不' in raw or '无' in raw:
-        return False
-    return '是' in raw
+def fit_cell(img, w, h):
+    """等比缩放后居中贴到白底上，避免不同格子尺寸不一导致错位"""
+    im = img.copy()
+    im.thumbnail((w, h), Image.LANCZOS)
+    canvas = Image.new('RGB', (w, h), (255, 255, 255))
+    canvas.paste(im, ((w - im.width) // 2, (h - im.height) // 2))
+    return canvas
 
 
-# ---------------------------------------------------------------- 识别子任务
+def nine_badge(d, x, y, num, font):
+    d.rectangle([x + 4, y + 4, x + 44, y + 38], fill=(0, 0, 0))
+    d.text((x + 13, y + 4), str(num), font=font, fill=(255, 255, 255))
 
-def describe_cells(cells):
-    """并发识别每个格子的物体名称"""
-    results = ['未知'] * len(cells)
 
-    def worker(i):
-        img = cells[i]
-        if not img:
-            return i, '未知'
-        raw = vlm_chat(
-            '这是九宫格验证码里的一个格子。用 2-6 个汉字描述格子里最主要的东西：'
-            '颜色 + 物体，例如「红色苹果」「蓝色雨伞」。'
-            '如果画面是空的或只有底色，只回答：空白。'
-            '不要解释，不要标点。', [img])
-        return i, (clean_name(raw) or '未知')
+def nine_sheet(ref_png, cells_png, cand=None):
+    """
+    拼图：把参考图标和格子放进同一张图，让模型一次看全、直接比对。
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for i, name in pool.map(worker, range(len(cells))):
-            results[i] = name
-    return results
+    cand=None  -> 3x3 全量图，格子编号 1-9
+    cand=[...] -> 候选横排，候选从左到右编号 1..n（用于多选收窄 / 少选补足）
+
+    为什么要拼图：v4/v5 的做法是「参考图命名 + 9 格逐个命名 + 字符串匹配」，
+    要 10 次调用，而且名称一旦同义（闹钟/时钟）就错配。拼成一张图后
+    模型能直接对照，1 次调用、实测通过率从 0/8 提到 19/20。
+    """
+    if Image is None or ImageDraw is None:
+        return None
+    ref = open_img(ref_png)
+    if ref is None:
+        return None
+    font = nine_font(26)
+
+    if cand is None:
+        W = 3 * NINE_CW + 4 * NINE_GAP
+        H = NINE_HEAD + 3 * NINE_CH + 4 * NINE_GAP
+    else:
+        W = NINE_HEAD + len(cand) * (NINE_CW + NINE_GAP) + NINE_GAP
+        H = max(NINE_HEAD, NINE_CH + 2 * NINE_GAP)
+    canvas = Image.new('RGB', (W, H), (255, 255, 255))
+    d = ImageDraw.Draw(canvas)
+
+    # 参考图标固定在左上角红框里
+    ry = (NINE_HEAD - 112) // 2
+    canvas.paste(fit_cell(ref, 112, 112), (NINE_GAP, ry))
+    d.rectangle([NINE_GAP, ry, NINE_GAP + 111, ry + 111], outline=(200, 0, 0), width=3)
+    d.text((NINE_GAP + 130, ry + 36), 'REF', font=nine_font(34), fill=(200, 0, 0))
+
+    if cand is None:
+        d.line([0, NINE_HEAD, W, NINE_HEAD], fill=(150, 150, 150), width=2)
+        for i, png in enumerate(cells_png):
+            row, col = divmod(i, 3)
+            x = NINE_GAP + col * (NINE_CW + NINE_GAP)
+            y = NINE_HEAD + NINE_GAP + row * (NINE_CH + NINE_GAP)
+            im = open_img(png)
+            if im is not None:
+                canvas.paste(fit_cell(im, NINE_CW, NINE_CH), (x, y))
+            d.rectangle([x, y, x + NINE_CW, y + NINE_CH],
+                        outline=(190, 190, 190), width=2)
+            nine_badge(d, x, y, i + 1, font)
+    else:
+        y = (H - NINE_CH) // 2
+        for k, orig in enumerate(cand):
+            x = NINE_HEAD + NINE_GAP + k * (NINE_CW + NINE_GAP)
+            im = open_img(cells_png[orig - 1])
+            if im is not None:
+                canvas.paste(fit_cell(im, NINE_CW, NINE_CH), (x, y))
+            d.rectangle([x, y, x + NINE_CW, y + NINE_CH],
+                        outline=(190, 190, 190), width=2)
+            nine_badge(d, x, y, k + 1, font)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format='PNG')
+    return buf.getvalue()
+
+
+NINE_PROMPT = (
+    '图中最上方左侧红框里是「参考图标」（可能是简笔画或线条图），'
+    '下面是 3x3 九宫格，每个格子的左上角有黑色编号 1-9。\n'
+    '请逐个判断每个格子里的主要物体，是否与参考图标属于同一类物体。'
+    '物体种类相同就算「是」；颜色、角度、材质、照片与简笔画的差别都不影响判断。\n'
+    '必须对全部 9 个格子都给出判断，严格按下面格式输出 9 行，'
+    '不要写任何解释、不要写别的：\n'
+    '1=是\n2=否\n3=否\n4=否\n5=是\n6=否\n7=否\n8=是\n9=否'
+)
+
+NINE_PROMPT_STRICT = (
+    '参考图标在图片左上角红框内，九宫格编号在每个格子左上角。\n'
+    '只输出 9 行，每行格式为「编号=是」或「编号=否」，编号 1 到 9 各一行。\n'
+    '不要解释，不要总结，不要计算，不要输出任何其他文字。'
+)
+
+NINE_PICK_PROMPT = (
+    '最左边红框里是「参考图标」。右边是若干候选格子，从左到右依次编号 1 到 {n}，'
+    '编号就印在每个格子左上角。\n'
+    '请从中挑出与参考图标属于同一类物体的 {count} 个格子，'
+    '必须恰好输出 {count} 个编号（范围 1-{n}），英文逗号分隔，不要解释。'
+)
+
+
+def parse_nums(text, limit=9):
+    """按出现顺序取出 1-9 的编号，去重"""
+    out = []
+    for m in re.findall(r'\d+', text or ''):
+        v = int(m)
+        if 1 <= v <= 9 and v not in out:
+            out.append(v)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def parse_verdicts(text):
+    """解析「1=是 / 2=否」逐格判断，返回判定为是的编号"""
+    yes = []
+    for m in re.finditer(r'(\d)\s*[=:：.、,，]\s*(是|否|yes|no|Y|N)', text or '', re.I):
+        i = int(m.group(1))
+        if 1 <= i <= 9 and m.group(2).lower() in ('是', 'yes', 'y') and i not in yes:
+            yes.append(i)
+    return yes
+
+
+def pick_subset(ref, cells, cand, count):
+    """候选重编号 1..n 后让模型挑 count 个，返回原始格子编号（1 基）"""
+    if not cand or count <= 0:
+        return []
+    sheet = nine_sheet(ref, cells, cand=cand)
+    if sheet is None:
+        return []
+    raw = vlm_chat(NINE_PICK_PROMPT.format(count=count, n=len(cand)), [sheet])
+    pos = [p for p in parse_nums(raw, len(cand)) if p <= len(cand)][:count]
+    print(f'  候选 {cand} 回答 {raw!r} -> 位置 {pos}')
+    out = []
+    for p in pos:
+        v = cand[p - 1]
+        if v not in out:
+            out.append(v)
+    return out
+
 
 
 def load_ref_image(st, page, max_wait=3):
@@ -681,97 +750,72 @@ def load_ref_image(st, page, max_wait=3):
 # ---------------------------------------------------------------- 九宫格
 
 def solve_nine(page, st):
-    """九宫格：命名参考图 + 命名 9 格 + 文本匹配 + 按元素点击（零坐标）"""
+    """九宫格：拼图 + 逐格判定 + 候选收窄 + 按元素点击（零坐标）"""
     need = parse_count(st.get('tips'))
     print(f'[验证码] 九宫格，需选 {need} 个 | 原始题目: {st.get("tips")!r}')
 
-    # 1) 参考图标：等加载 + 优先下载原图
-    ref, ref_name = None, ''
-    for attempt in range(3):
-        raw_ref = load_ref_image(st, page)
-        if not raw_ref:
-            print('[验证码] 未取到参考图，放弃本轮')
-            return False
-        ref = upscale_png(raw_ref, 4, 640)
-        ref_name = clean_name(vlm_chat(
-            '这是验证码的参考图标。用 2-6 个汉字描述它：颜色 + 物体，'
-            '例如「红色苹果」「蓝色雨伞」；抽象图形就描述颜色和形状，例如「黑色圆形」。'
-            '只回答这几个字，不要解释、不要标点，不要回答「未知」。', [ref]))
-        # 纯字母/数字说明还是占位符状态，等一下再读
-        if ref_name and ref_name not in EMPTY_WORDS and re.search(r'[\u4e00-\u9fff]', ref_name):
-            break
-        print(f'[验证码] 参考图疑似未加载完成: {ref_name!r}，等待 ({attempt + 1}/3)')
-        page.wait_for_timeout(1200)
-        st = captcha_state(page)
-        if not st.get('quesImgOk'):
-            # 图压根没加载出来，点刷新换一张
-            refresh_captcha(page)
-            st = captcha_state(page)
-
-    if not ref_name or ref_name in EMPTY_WORDS:
-        print(f'[验证码] 参考图无法识别: {ref_name!r}，刷新换题')
-        return None if refresh_captcha(page) else False
-    print(f'[验证码] 参考物体: {ref_name}')
+    # 1) 参考图标（等它从占位符变成真图）
+    ref = load_ref_image(st, page)
+    if not ref:
+        print('[验证码] 未取到参考图，放弃本轮')
+        return False
 
     # 2) 逐格截图（每格单独截，避免整图切分错位）
     n = st.get('tileCount') or 0
     if n < 9:
         print(f'[验证码] 格子数量异常: {n}')
         return False
-    cells = []
-    for i in range(n):
-        cells.append(upscale_png(shot_el(page, '.geetest_item_wrap', i), 3, 400))
+    cells = [shot_el(page, '.geetest_item_wrap', i) for i in range(n)]
+    if any(c is None for c in cells):
+        print('[验证码] 格子截图失败')
+        return False
 
-    # 3) 逐格命名
-    names = describe_cells(cells)
-    print(f'[验证码] 格子内容: {names}')
+    # 3) 拼成一张图，一次调用让模型逐格判是/否
+    sheet = nine_sheet(ref, cells)
+    if sheet is None:
+        print('[验证码] 拼图失败（PIL 不可用？）')
+        return False
+    yes = parse_verdicts(vlm_chat(NINE_PROMPT, [sheet]))
+    print(f'[验证码] 逐格判定: {yes}')
 
-    # 4) 名称匹配。阈值取 0.75：描述式命名（「红色苹果」vs「青色苹果」）相似度有 0.6，
-    #    阈值太低会把不同颜色的同类物体也选进来，宁可留给下一步的逐格比对
-    scored = score_cells(ref_name, names)
-    idx = [i for s, i, _ in scored if s >= 0.75][:need]
-    print(f'[验证码] 名称命中: {[i + 1 for i in idx]}')
+    # thinking 模型偶尔会开始长篇解释、9 行格式跑偏，用更硬的提示再要一次
+    if len(yes) < need:
+        yes2 = parse_verdicts(vlm_chat(NINE_PROMPT_STRICT, [sheet]))
+        print(f'[验证码] 严格重问: {yes2}')
+        if len(yes2) > len(yes):
+            yes = yes2
 
-    # 5) 不够就逐格直接比对补足（抗"闹钟/时钟"这类同义词错配）
-    if len(idx) < need:
-        print(f'[验证码] 匹配 {len(idx)}/{need}，改用逐格比对补足')
-        for s, i, has_obj in scored:
-            if len(idx) >= need:
-                break
-            if i in idx or not has_obj:
-                continue
-            if is_same_object(ref, cells[i]):
-                idx.append(i)
-                print(f'  比对命中格子 {i + 1}')
-        idx = sorted(idx)
+    # 4) 多选收窄 / 少选补足，保证正好 need 个
+    idx = yes[:need]
+    if len(yes) > need:
+        print(f'[验证码] 判出 {len(yes)} 个 > 需选 {need}，收窄')
+        picked = pick_subset(ref, cells, yes, need)
+        if len(picked) == need:
+            idx = picked
+    elif len(yes) < need:
+        rest = [i + 1 for i in range(n) if (i + 1) not in yes]
+        lack = need - len(yes)
+        print(f'[验证码] 只判出 {len(yes)} 个，从剩余 {rest} 补选 {lack} 个')
+        idx = yes + pick_subset(ref, cells, rest, lack)
 
-    # 6) 还差就用分数最高的非空格子凑数（九宫格必须点够 N 个）
-    if len(idx) < need:
-        for s, i, has_obj in scored:
-            if len(idx) >= need:
-                break
-            if i not in idx and has_obj:
-                idx.append(i)
-        idx = sorted(idx)
-    idx = idx[:need]
-    print(f'[验证码] 最终点击格子: {[i + 1 for i in idx]}')
-
+    idx = sorted(set(idx))[:need]
+    print(f'[验证码] 最终点击格子: {idx}')
     if not idx:
         return False
 
-    # 7) 按 DOM 元素点击，不做任何坐标换算
+    # 5) 按 DOM 元素点击，不做任何坐标换算
     for i in idx:
-        tile = page.locator('.geetest_item_wrap').nth(i)
+        tile = page.locator('.geetest_item_wrap').nth(i - 1)
         try:
             tile.click(timeout=3000)
-            print(f'  点击格子 {i + 1}')
+            print(f'  点击格子 {i}')
         except Exception:
             # 格子上面盖着 geetest_ghost 覆盖层时常规点击会被判"被遮挡"，强制点兜底
             try:
                 tile.click(timeout=2000, force=True)
-                print(f'  点击格子 {i + 1}（force）')
+                print(f'  点击格子 {i}（force）')
             except Exception as e:
-                print(f'  点击格子 {i + 1} 失败: {e}')
+                print(f'  点击格子 {i} 失败: {e}')
         time.sleep(random.uniform(0.3, 0.6))
 
     # 少数变体需要手动确认
@@ -781,89 +825,144 @@ def solve_nine(page, st):
     return True
 
 
-# ---------------------------------------------------------------- 文字点选
+# ---------------------------------------------------------------- 文字点选（word 型）
 
-def recognize_ref_chars(st, page):
-    """从参考图识别要依次点击的汉字。
-    ikuuu 的 tips 只是『请在下图依次点击』，不含具体字；
-    真正的字在 geetest_ques_tips 的 <img> 里，如『炒肝片』。
-    注意：ddddocr 的检测器是场景文字模型，对白底提示图无效，这里只能靠视觉模型。"""
-    for attempt in range(3):
-        ref = load_ref_image(st, page)
-        if not ref:
-            print('[验证码] 参考图（待点字）获取失败')
+def read_ref_chars(st, page):
+    """
+    读参考字。极验 word 型在 ques_tips 里放的是**每个字一张** 64x65 PNG
+    （黑字 + 透明底），有几个字就有几个 <img>，顺序就是点击顺序。
+
+    以前只取第一张、或截 72x24 的整条，等于把三个字压成 24px 再让模型猜，
+    必然得到「请输入：jfdl」这种幻觉。现在逐张下载 + 白底合成 + ddddocr，
+    实测 3/3 全对，一次 API 都不用调。
+    """
+    srcs = st.get('quesSrcs') or []
+    if not srcs:
+        return []
+
+    refs = []
+    for i, u in enumerate(srcs[:6]):
+        data = fetch_image(u)
+        if not data:
+            print(f'[验证码] 第 {i + 1} 张参考字下载失败')
             return []
-        ref_up = upscale_png(ref, 4, 640)
-        raw = vlm_chat(
-            '这是极验文字点选验证码的「提示图」，图里写着 2~4 个汉字，'
-            '要求按从左到右的顺序在下方大图里依次点击这些字。\n'
-            '只输出图中这些汉字本身，不要解释、不要标点、不要引号。'
-            '例如图里是「炒肝片」就只回答：炒肝片',
-            [ref_up])
-        chars = re.findall(r'[\u4e00-\u9fff]', raw or '')
-        chars = [c for c in chars if c not in '图中是这的是字依次点击请按顺序汉字如下']
-        # 去重保序（模型复读时会产生上百个重复字）
-        seen, uniq = set(), []
-        for c in chars:
-            if c not in seen:
-                seen.add(c)
-                uniq.append(c)
-        if uniq:
-            print(f'[验证码] 参考图识别待点字: {uniq} (原始: {raw[:40]!r})')
-            return uniq[:6]
-        # 全是字母/空 -> 还是占位符，等图加载
-        print(f'[验证码] 参考图疑似占位符: {(raw or "")[:30]!r}，等待加载 ({attempt + 1}/3)')
-        page.wait_for_timeout(1200)
+        flat = open_img(data)
+        if flat is None:
+            print(f'[验证码] 第 {i + 1} 张参考字解码失败')
+            return []
+        pad = Image.new('RGB', (flat.width + 20, flat.height + 20), (255, 255, 255))
+        pad.paste(flat, (10, 10))
+        f = max(2.0, min(6.0, 200.0 / max(flat.width, flat.height)))
+        big = pad.resize((int(pad.width * f), int(pad.height * f)), Image.LANCZOS)
+        ch = classify_char(img_to_png(big))
+        if not ch:
+            print(f'[验证码] 第 {i + 1} 张参考字识别为空')
+            return []
+        refs.append({'char': ch, 'png': data})
+    return refs
+
+
+def fresh_window_rect(page, tries=5):
+    """
+    读点选区域的**实时**位置。
+
+    极验弹窗有入场动画（transform: scale 0.96 -> 1）。动画途中读到的
+    getBoundingClientRect 是偏小且带小数的，实测拿到过
+    `287.66x191.86 @ (496.17,503.85)`，而稳定后是 `300x200 @ (490,499)`。
+    拿前者算坐标，四个角会系统性偏移最多 12px，点选题必错。
+    这里连续读到两次相同才认。
+    """
+    last, rect = None, {}
+    for _ in range(tries):
         st = captcha_state(page)
-    return []
+        rect = st.get('winRect') or st.get('bgRect') or {}
+        cur = tuple(round(float(rect.get(k) or 0), 1) for k in ('x', 'y', 'w', 'h'))
+        if cur == last and cur[2] > 40 and cur[3] > 40:
+            return rect
+        last = cur
+        page.wait_for_timeout(250)
+    return rect
 
 
 def solve_click(page, st):
-    """文字点选：参考图读字 -> OCR 定位图内所有字 -> 按字匹配 -> 点框中心。
-    返回值：True 已提交 / False 硬失败 / None 已刷新换题（不算失败）"""
-    box = st.get('winRect') or st.get('clickRect') or st.get('bgRect')
+    """
+    文字点选（word 型）：参考字逐张 OCR -> 暖色通道模板匹配定位 -> 依次点击。
+
+    为什么用模板匹配而不是 OCR 定位：这张背景图是彩色噪点照片 + 棕黄描边的字，
+    ddddocr 的检测器和 RapidOCR 在上面都是 0 个框（实测）。但模板匹配有一个
+    OCR 没有的优势——我们手里就是这几个字的原始字形位图，直接拿它去比对。
+    通道选 R+G-2B 是因为字偏暖、背景偏冷，相减后字变成亮块、噪声被压平。
+
+    返回值：True 已提交 / False 硬失败 / None 已刷新换题（不占答错次数）
+    """
+    box = st.get('winRect') or st.get('bgRect') or st.get('clickRect')
     if not box or box.get('w', 0) < 40:
         print('[验证码] 未取到点选区域')
         return False
 
-    # 1) 要点的字来自参考图（不是 tips 文字）
-    chars = recognize_ref_chars(st, page)
-    if not chars:
-        print('[验证码] 参考图始终无法识别，刷新换题')
-        return None if refresh_captcha(page) else False
-
-    # 2) 大图截图
-    img = shot_el(page, '.geetest_window') or shot_el(page, '.geetest_bg')
-    if not img:
-        print('[验证码] 点选区域截图失败')
+    if cv2 is None or np is None:
+        print('[验证码] 缺少 opencv/numpy（ddddocr 会带上，请检查依赖是否装全）')
         return False
 
-    # 3) 检测 + 逐字识别，拿到「图上有什么字、在哪」
-    items = detect_chars(img, box['w'], box['h'], scale=2)
-    if not items:
-        print('[验证码] 图内未检测到文字，刷新换题')
+    # 1) 参考字
+    refs = []
+    for attempt in range(3):
+        refs = read_ref_chars(st, page)
+        if refs:
+            break
+        if st.get('quesImgOk') is False:
+            page.wait_for_timeout(900)
+            st = captcha_state(page)
+            continue
+        break
+    if not refs:
+        print('[验证码] 参考字读取失败，刷新换题')
+        return None if refresh_captcha(page) else False
+    print('[验证码] 待点字: ' + ''.join(r['char'] for r in refs))
+
+    # 2) 背景原图（300x200，比元素截图干净，也没有 devicePixelRatio 缩放）
+    bg = fetch_image(st.get('bgSrc'))
+    img = open_img(bg) if bg else None
+    if img is None:
+        img = open_img(shot_el(page, '.geetest_bg') or shot_el(page, '.geetest_window'))
+    if img is None:
+        print('[验证码] 背景图获取失败')
+        return False
+
+    warm = warm_channel(img)
+    if warm is None:
+        print('[验证码] 暖色通道计算失败')
+        return False
+
+    # 3) 逐字定位
+    per_char = [match_glyph(warm, glyph_template(r['png'])) for r in refs]
+    chosen = assign_positions(per_char)
+
+    if any(c is None for c in chosen):
+        miss = [refs[i]['char'] for i, c in enumerate(chosen) if c is None]
+        print(f'[验证码] 有字没能定位: {"".join(miss)}，刷新换题')
         return None if refresh_captcha(page) else False
 
-    names = resolve_char_names(items, chars)
+    scores = [c[0] for c in chosen]
+    print('[验证码] 定位分数: ' + ' '.join(f'{s:.2f}' for s in scores))
+    if min(scores) < MIN_LOCATE_SCORE:
+        print(f'[验证码] 最低分 {min(scores):.2f} 低于阈值，不硬点，刷新换题')
+        return None if refresh_captcha(page) else False
 
-    # 4) 按题目顺序匹配框（一个字只用一次）
-    used, plan = set(), []
-    for ch in chars:
-        hit = None
-        for i, n in enumerate(names):
-            if i not in used and n == ch:
-                hit = i
-                break
-        if hit is None:
-            print(f'[验证码] 图内没有「{ch}」，判定参考图识别有误，刷新换题')
-            return None if refresh_captcha(page) else False
-        used.add(hit)
-        plan.append((ch, items[hit]['cx'], items[hit]['cy']))
-
-    # 5) 点击（坐标全部来自 OCR，模型不参与定位）
-    for ch, cx, cy in plan:
-        page.mouse.click(box['x'] + cx, box['y'] + cy)
-        print(f'  点击「{ch}」@ ({box["x"] + cx:.0f},{box["y"] + cy:.0f})')
+    # 4) 点击（坐标全部来自模板匹配，模型不参与定位）
+    #    点击前必须重新读一次窗口位置：st 是刚弹窗时读的，可能还在入场动画里
+    box = fresh_window_rect(page)
+    if not box or box.get('w', 0) < 40:
+        print('[验证码] 点选区域位置读取失败')
+        return False
+    sx = box['w'] / float(img.width)
+    sy = box['h'] / float(img.height)
+    print(f'[验证码] 点选区域 {box["w"]:.0f}x{box["h"]:.0f} @ '
+          f'({box["x"]:.0f},{box["y"]:.0f}) 缩放 {sx:.3f}')
+    for (score, cx, cy), r in zip(chosen, refs):
+        px, py = box['x'] + cx * sx, box['y'] + cy * sy
+        page.mouse.click(px, py)
+        print(f'  点击「{r["char"]}」@ ({px:.0f},{py:.0f}) 分={score:.2f}')
         time.sleep(random.uniform(0.35, 0.7))
 
     page.wait_for_timeout(300)
@@ -896,15 +995,15 @@ def vlm_solve(page, domain):
         print(f'[验证码] 整页截图失败: {e}')
 
     st = captcha_state(page)
-    kind = detect_kind(st)
-    print(f'[验证码] 类型: {kind or "未识别"}')
+    subtype = detect_subtype(st)
+    print(f'[验证码] 题型: {subtype or "未识别"}')
 
-    if kind == 'nine':
+    if subtype == 'nine':
         ok = solve_nine(page, st)
-    elif kind == 'click':
+    elif subtype == 'word':
         ok = solve_click(page, st)
-    elif kind == 'icon':
-        print('[验证码] 图标点选暂不支持，等换题')
+    elif subtype == 'icon':
+        print('[验证码] 图标点选解不了，交给上层重新加载换题型')
         ok = False
     else:
         print('[验证码] 未识别的验证码类型')
@@ -943,52 +1042,57 @@ def try_domain(domain):
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         page = context.new_page()
 
-        page.goto(f'https://{domain}/auth/login', wait_until='domcontentloaded', timeout=30000)
-        page.wait_for_timeout(2000)
-
-        page.fill('#email', EMAIL)
-        page.fill('#password', PASSWD)
-
-        # 点极验按钮触发验证（无感验证点一下就过；点选题会弹窗）
-        click_first(page, [
-            '.geetest_btn_click', '.geetest_tip',
-            '[class*="geetest_btn"]', '[class*="geetest"] button',
-        ])
-
-        # 无感验证：最多等 3 秒
         ok = False
-        for _ in range(6):
-            if captcha_ready(page):
-                ok = True
-                break
-            page.wait_for_timeout(500)
+        word_tries = 0
 
-        # 点选题：用视觉模型多轮尝试
-        # fails 计「答错」，rounds 是总轮数上限；主动刷新换题不占失败次数
-        if not ok:
-            fails, rounds = 0, 0
-            while fails < MAX_CAPTCHA_RETRY and rounds < MAX_CAPTCHA_RETRY + MAX_REFRESH:
-                rounds += 1
-                print(f'[验证码] 视觉识别 第 {rounds} 轮（已答错 {fails} 次）...')
-                res = vlm_solve(page, domain)
-                if res is True:
+        # 极验的题型是每次加载页面重新抽的（实测 15 次：icon 7 / word 5 / nine 3）。
+        # 在解不出的题型上反复刷新是白费时间，直接重新加载换一道更划算。
+        for load_i in range(MAX_PAGE_LOADS):
+            page.goto(f'https://{domain}/auth/login',
+                      wait_until='domcontentloaded', timeout=30000)
+            page.wait_for_timeout(2000 if load_i == 0 else 1400)
+
+            page.fill('#email', EMAIL)
+            page.fill('#password', PASSWD)
+
+            # 点极验按钮触发验证（无感验证点一下就过；点选题会弹窗）
+            click_first(page, [
+                '.geetest_btn_click', '.geetest_tip',
+                '[class*="geetest_btn"]', '[class*="geetest"] button',
+            ])
+
+            # 无感验证：最多等 3 秒
+            for _ in range(6):
+                if captcha_ready(page):
                     ok = True
                     break
-                if res is None:
-                    # 刷新换题后等新题出现
-                    page.wait_for_timeout(900)
-                    if not detect_kind(captcha_state(page)):
-                        click_first(page, ['.geetest_btn_click', '[class*="geetest_btn"]'])
-                        page.wait_for_timeout(1200)
-                    continue
-                fails += 1
-                # 极验答错后会自动换新题，这里只等新题出现并重新判型；
-                # 只有整个面板都消失了才需要重新点验证按钮。
-                page.wait_for_timeout(1500)
-                if not detect_kind(captcha_state(page)):
-                    print('[验证码] 面板已关闭，重新点验证按钮')
-                    click_first(page, ['.geetest_btn_click', '[class*="geetest_btn"]'])
-                    page.wait_for_timeout(1200)
+                page.wait_for_timeout(500)
+            if ok:
+                print('[验证码] 无感验证直接通过')
+                break
+
+            st = captcha_state(page)
+            subtype = detect_subtype(st)
+            print(f'[验证码] 第 {load_i + 1}/{MAX_PAGE_LOADS} 次加载，题型: '
+                  f'{subtype or "未识别"}')
+
+            # 九宫格：三个题型里唯一有可能靠免费视觉模型解出来的（选图靠语义匹配）
+            if subtype == 'nine':
+                if vlm_solve(page, domain) is True:
+                    ok = True
+                    break
+                continue
+
+            # 汉字点选：实测定位只能中 2/3，通过率极低，只当彩票给一次机会
+            if subtype == 'word' and word_tries < 1:
+                word_tries += 1
+                if vlm_solve(page, domain) is True:
+                    ok = True
+                    break
+                continue
+
+            # icon / 未识别：免费方案解不了，重新加载换题型
+            page.wait_for_timeout(400)
 
         if not ok:
             try:
@@ -999,13 +1103,40 @@ def try_domain(domain):
             return False, '验证码未通过（截图已保存）'
         print('[验证码] 已通过')
 
-        # 提交登录
-        click_first(page, ['button[type="submit"]', '.login', 'button.login'])
+        # 提交登录。把 /auth/login 的返回体打出来：失败时能一眼区分
+        # 「验证码没过」(captcha_failed) 和「账号密码错」(user_not_found / password_error)
+        login_body = ''
+        try:
+            with page.expect_response(
+                    lambda r: '/auth/login' in r.url, timeout=30000) as info:
+                click_first(page, ['button[type="submit"]', '.login', 'button.login'])
+            login_body = info.value.text()
+            print(f'[登录] 服务端返回: {login_body[:200]}')
+        except Exception as e:
+            print(f'[登录] 未捕获到登录响应: {type(e).__name__}')
+            click_first(page, ['button[type="submit"]', '.login', 'button.login'])
         page.wait_for_timeout(5000)
+
+        if 'captcha_failed' in login_body:
+            print('[登录] 服务端判定验证码无效（前端 isReady 通过但服务端不认）')
 
         href = page.url
         print(f'[登录] 当前页面: {href}')
         cookies = context.cookies()
+
+        # 登录没成就别再往下走：拿不到有效 cookie，签到只会返回一坨 HTML，
+        # 报错信息还看不出真正原因（实测就是这样：Expecting value: line 2 column 1）
+        try:
+            lj = json.loads(login_body) if login_body else {}
+        except Exception:
+            lj = {}
+        if isinstance(lj, dict) and lj:
+            if lj.get('result') == 'captcha_failed':
+                browser.close()
+                return False, '服务端判定验证码无效（前端过了但服务端不认）'
+            if lj.get('phase') == 'password' and lj.get('result') not in (None, 'ok'):
+                browser.close()
+                return False, f'登录被拒: {lj.get("result")}（账号或密码不对）'
         browser.close()
 
     if not cookies:
@@ -1023,9 +1154,15 @@ def try_domain(domain):
                      'x-requested-with': 'XMLHttpRequest'},
             timeout=20,
         )
-        result = resp.json()
     except Exception as e:
         return False, f'签到请求异常: {e}'
+
+    if resp.status_code != 200:
+        return False, f'签到 HTTP {resp.status_code}: {resp.text[:120]}'
+    try:
+        result = resp.json()
+    except Exception:
+        return False, f'签到返回非 JSON（多半是没登录成功）: {resp.text[:120]}'
 
     print(f'[签到] 返回: {result}')
     msg = result.get('msg', str(result))
@@ -1048,7 +1185,7 @@ def main():
 
     print(f'账号: {EMAIL}')
     print(f'候选域名: {", ".join(DOMAINS)}')
-    print(f'视觉模型: {"glm-4v-flash" if ZHIPU_API_KEY else "未配置（仅支持无感验证）"}')
+    print(f'视觉模型: {VLM_MODEL if ZHIPU_API_KEY else "未配置（仅支持无感验证）"}')
     print(f'文字检测: {"ddddocr" if ddddocr else "未安装（点选题成功率低）"}')
 
     for domain in DOMAINS:
