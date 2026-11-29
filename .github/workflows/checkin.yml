@@ -13,7 +13,7 @@ concurrency:
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Checkout
@@ -23,7 +23,7 @@ jobs:
         # 拦在第一步：仓库里还是旧代码就直接红，不要白跑 20 分钟
         run: |
           if ! grep -q "^VERSION = " main.py; then
-            echo "::error::main.py 里没有 VERSION 标记，仓库里还是旧代码，请先提交 v4"
+            echo "::error::main.py 里没有 VERSION 标记，仓库里还是旧代码，请先提交 v6"
             exit 1
           fi
           grep -m1 "^VERSION = " main.py
@@ -48,9 +48,10 @@ jobs:
           python -m playwright install --with-deps chromium
 
       - name: Verify OCR
-        # 不设成致命错误：ddddocr 缺失时脚本仍会降级运行，只是点选题成功率低
+        # 不设成致命错误：ddddocr 缺失时脚本仍会降级运行，只是汉字点选一定失败
         run: |
-          python -c "import ddddocr; print('ddddocr ok')" || echo "::warning::ddddocr 不可用，点选题将退化"
+          python -c "import ddddocr, cv2, numpy; print('ddddocr + cv2 + numpy ok')" \
+            || echo "::warning::ddddocr/cv2 不可用，汉字点选将退化"
 
       - name: Run checkin
         env:
@@ -58,9 +59,14 @@ jobs:
           IKUUU_PASSWD: ${{ secrets.IKUUU_PASSWD }}
           IKUUU_DOMAINS: ${{ vars.IKUUU_DOMAINS }}
           ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+          ZHIPU_MODEL: ${{ vars.ZHIPU_MODEL }}
           SCKEY: ${{ secrets.SCKEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
-        run: python3 main.py
+        run: |
+          if [ -z "$ZHIPU_API_KEY" ]; then
+            echo "::warning::没有配置 ZHIPU_API_KEY，九宫格验证码无法求解，签到大概率失败"
+          fi
+          python3 main.py
 
       - name: Upload captcha screenshots for debugging
         if: failure()
